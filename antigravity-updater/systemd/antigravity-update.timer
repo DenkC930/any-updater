@@ -1,0 +1,12 @@
+[Unit]
+Description=Run Google Antigravity Auto-Updater Daily and on Boot
+
+[Timer]
+OnCalendar=*-*-* 10:00:00
+RandomizedDelaySec=10m
+OnBootSec=90s
+Persistent=true
+Unit=antigravity-update.service
+
+[Install]
+WantedBy=timers.target

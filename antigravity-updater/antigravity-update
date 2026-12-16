@@ -1,0 +1,447 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Google Antigravity Linux (Desktop App + CLI) updater for Deepin / Debian-based systems
+# Installed at: /usr/local/bin/antigravity-update
+
+readonly INSTALL_DIR="/opt/Antigravity"
+readonly STAGED_DIR="/opt/.Antigravity.staged"
+readonly EXTRACT_TMP="/opt/.Antigravity.extract.tmp"
+readonly BACKUP_DIR="/opt/.Antigravity.bak"
+readonly SYMLINK_PATH="/usr/local/bin/antigravity"
+
+readonly CACHE_DIR="/var/cache/antigravity-updater"
+readonly STAGED_META="${CACHE_DIR}/staged.meta"
+readonly NOTIFIED_META="${CACHE_DIR}/notified.meta"
+readonly LOCK_FILE="/var/lock/antigravity-update.lock"
+readonly LOG_FILE="/var/log/antigravity-update.log"
+
+readonly DOWNLOAD_PAGE="https://antigravity.google/download/?os=linux"
+readonly DESKTOP_USER="${SUDO_USER:-$(id -un)}"
+readonly DESKTOP_UID="$(id -u "$DESKTOP_USER")"
+readonly AGY_BIN="/home/${DESKTOP_USER}/.local/bin/agy"
+readonly PYTHON="/usr/bin/python3"
+
+MODE_CHECK=0
+MODE_AUTO=0
+MODE_KILL=0
+MODE_FORCE=0
+SKIP_CLI=0
+
+usage() {
+  cat <<'EOF'
+用法: antigravity-update [选项]
+
+Google Antigravity Linux 桌面端（及 agy CLI）官方一键更新工具。
+默认从 https://antigravity.google/download/?os=linux 获取最新官方安装包。
+
+选项:
+  --check      仅检查本地与官方最新版本，不下载也不修改文件
+  --auto       自动模式（供每日定时任务使用）：若程序正在运行则提前下载暂存并弹出桌面通知，不强制关闭
+  --kill       若检测到 Antigravity 正在运行，自动优雅关闭后再升级
+  --force      即使当前已是最新版本，也强制重新下载并覆盖安装
+  --skip-cli   跳过同步更新 agy 命令行工具
+  -h, --help   显示此帮助信息
+EOF
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --check)    MODE_CHECK=1 ;;
+    --auto)     MODE_AUTO=1 ;;
+    --kill)     MODE_KILL=1 ;;
+    --force)    MODE_FORCE=1 ;;
+    --skip-cli) SKIP_CLI=1 ;;
+    -h|--help)  usage; exit 0 ;;
+    *)
+      echo "未知选项: $arg" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+# 除 --check 外都需要 root 权限以安全替换 /opt/Antigravity 并设置 chrome-sandbox (4755)
+if [[ "$MODE_CHECK" -eq 0 && "${EUID}" -ne 0 ]]; then
+  exec sudo /usr/local/bin/antigravity-update "$@"
+fi
+
+log() {
+  local ts msg
+  ts="$(date '+%Y-%m-%d %H:%M:%S')"
+  msg="[$ts] $*"
+  echo "$msg"
+  if [[ "${EUID}" -eq 0 ]]; then
+    if [[ -f "$LOG_FILE" ]] && [[ "$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)" -gt 1048576 ]]; then
+      mv -f "$LOG_FILE" "${LOG_FILE}.old" 2>/dev/null || true
+    fi
+    echo "$msg" >> "$LOG_FILE" 2>/dev/null || true
+  fi
+}
+
+notify_desktop() {
+  local title="$1"
+  local body="$2"
+  local urgency="${3:-normal}"
+  local bus="/run/user/${DESKTOP_UID}/bus"
+  if [[ -S "$bus" ]] && command -v notify-send >/dev/null 2>&1; then
+    if [[ "${EUID}" -eq 0 ]]; then
+      sudo -u "$DESKTOP_USER" \
+        DISPLAY=":0" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=${bus}" \
+        notify-send -u "$urgency" -a "Antigravity 更新助手" "$title" "$body" 2>/dev/null || true
+    else
+      DISPLAY=":0" DBUS_SESSION_BUS_ADDRESS="unix:path=${bus}" \
+        notify-send -u "$urgency" -a "Antigravity 更新助手" "$title" "$body" 2>/dev/null || true
+    fi
+  fi
+}
+
+read_asar_version() {
+  local app_dir="$1"
+  local asar="${app_dir}/resources/app.asar"
+  local marker="${app_dir}/.antigravity-version"
+  if [[ -f "$asar" ]]; then
+    local ver
+    ver="$("$PYTHON" - "$asar" <<'PY' 2>/dev/null || true
+import json, struct, sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    hdr = f.read(16)
+    if len(hdr) < 16:
+        sys.exit(1)
+    data_size = struct.unpack("<I", hdr[4:8])[0]
+    str_len = struct.unpack("<I", hdr[12:16])[0]
+    header = json.loads(f.read(str_len).decode("utf-8"))
+    pkg = header["files"]["package.json"]
+    f.seek(8 + data_size + int(pkg["offset"]))
+    pj = json.loads(f.read(int(pkg["size"])).decode("utf-8"))
+    v = pj.get("version", "").strip()
+    if v:
+        print(v)
+PY
+)"
+    if [[ -n "$ver" ]]; then
+      echo "$ver"
+      return 0
+    fi
+  fi
+  if [[ -f "$marker" ]]; then
+    tr -d '[:space:]' < "$marker"
+    return 0
+  fi
+  echo "unknown"
+}
+
+version_gt() {
+  "$PYTHON" - "$1" "$2" <<'PY'
+import re, sys
+def parse(v):
+    nums = re.findall(r'\d+', v)
+    return tuple(int(x) for x in nums) if nums else (0,)
+a, b = parse(sys.argv[1]), parse(sys.argv[2])
+sys.exit(0 if a > b else 1)
+PY
+}
+
+detect_arch_tag() {
+  case "$(uname -m)" in
+    x86_64|amd64)  echo "linux-x64" ;;
+    aarch64|arm64) echo "linux-arm" ;;
+    *)
+      log "ERROR: 不支持的 CPU 架构: $(uname -m)"
+      exit 1
+      ;;
+  esac
+}
+
+fetch_latest_info() {
+  local arch_tag="$1"
+  local html
+  html="$(curl -fsSL --retry 4 --retry-delay 5 --retry-all-errors --connect-timeout 20 --max-time 60 "$DOWNLOAD_PAGE")"
+  "$PYTHON" -c '
+import re, sys
+arch = sys.argv[1]
+html = sys.stdin.read()
+pat = re.compile(
+    r"(https://storage\.googleapis\.com/antigravity-public/antigravity-hub/([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)/"
+    + re.escape(arch)
+    + r"/Antigravity\.tar\.gz)"
+)
+m = pat.search(html)
+if not m:
+    sys.exit(1)
+url, ver, build_num = m.group(1), m.group(2), m.group(3)
+print(f"{ver}|{ver}-{build_num}|{url}")
+' "$arch_tag" <<<"$html"
+}
+
+is_antigravity_running() {
+  pgrep -f '^/opt/Antigravity/antigravity($| )' >/dev/null 2>&1 \
+    || pgrep -f '^/opt/Antigravity/resources/bin/language_server($| )' >/dev/null 2>&1
+}
+
+read_staged_meta() {
+  if [[ -f "$STAGED_META" && -x "${STAGED_DIR}/antigravity" ]]; then
+    cat "$STAGED_META"
+  fi
+}
+
+cleanup_staged() {
+  rm -rf "$STAGED_DIR" "$EXTRACT_TMP" "$STAGED_META" "$NOTIFIED_META"
+}
+
+update_cli_if_present() {
+  if [[ "$SKIP_CLI" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ -x "$AGY_BIN" ]]; then
+    log "正在检查 Antigravity CLI (agy) 更新..."
+    local cli_out=""
+    if cli_out="$(timeout 300 sudo -u "$DESKTOP_USER" HOME="/home/${DESKTOP_USER}" "$AGY_BIN" update 2>&1)"; then
+      local clean_line
+      clean_line="$(printf '%s\n' "$cli_out" | tr '\r' '\n' | sed '/^[[:space:]]*$/d' | tail -n 1 || true)"
+      log "agy CLI 检查/更新完成: ${clean_line:-ok}"
+    else
+      log "WARN: agy CLI 更新未完成（不影响桌面端，可稍后手动运行 agy update）。"
+    fi
+  fi
+}
+
+apply_staged_update() {
+  local old_ver="$1"
+  local new_ver="$2"
+
+  if is_antigravity_running; then
+    log "WARN: 替换前再次检测到 Antigravity 正在运行，已中止替换以保护当前会话。"
+    return 2
+  fi
+
+  log "正在应用暂存更新到 ${INSTALL_DIR} (v${old_ver} -> v${new_ver})..."
+
+  chown -R "${DESKTOP_USER}:${DESKTOP_USER}" "$STAGED_DIR"
+  if [[ -f "${STAGED_DIR}/chrome-sandbox" ]]; then
+    chown root:root "${STAGED_DIR}/chrome-sandbox"
+    chmod 4755 "${STAGED_DIR}/chrome-sandbox"
+  fi
+  printf '%s\n' "$new_ver" > "${STAGED_DIR}/.antigravity-version"
+  chown "${DESKTOP_USER}:${DESKTOP_USER}" "${STAGED_DIR}/.antigravity-version"
+
+  rm -rf "$BACKUP_DIR"
+  if [[ -d "$INSTALL_DIR" ]]; then
+    if ! mv "$INSTALL_DIR" "$BACKUP_DIR"; then
+      log "ERROR: 无法备份现有目录 ${INSTALL_DIR}。"
+      return 1
+    fi
+  fi
+
+  if ! mv "$STAGED_DIR" "$INSTALL_DIR"; then
+    log "ERROR: 无法将新版移动到 ${INSTALL_DIR}，正在回滚..."
+    if [[ -d "$BACKUP_DIR" ]]; then
+      mv "$BACKUP_DIR" "$INSTALL_DIR" || true
+    fi
+    return 1
+  fi
+
+  rm -rf "$BACKUP_DIR" "$STAGED_META" "$NOTIFIED_META"
+  ln -sfn "${INSTALL_DIR}/antigravity" "$SYMLINK_PATH"
+
+  local verified_ver
+  verified_ver="$(read_asar_version "$INSTALL_DIR")"
+  log "升级成功！Antigravity 当前版本: v${verified_ver}"
+  notify_desktop "Antigravity 已自动升级" "已更新至 v${verified_ver}（原版本 v${old_ver}）"
+  return 0
+}
+
+stage_release() {
+  local target_ver="$1"
+  local target_build="$2"
+  local target_url="$3"
+
+  mkdir -p "$CACHE_DIR"
+  local part_file="${CACHE_DIR}/Antigravity-${target_build}.tar.gz.part"
+  local tgz_file="${CACHE_DIR}/Antigravity-${target_build}.tar.gz"
+
+  # 清理旧版本的残留缓存压缩包
+  find "$CACHE_DIR" -maxdepth 1 -type f -name 'Antigravity-*.tar.gz*' \
+    ! -name "Antigravity-${target_build}.tar.gz*" -delete 2>/dev/null || true
+
+  if [[ ! -f "$tgz_file" ]]; then
+    log "开始下载官方安装包: ${target_url}"
+    local curl_opts=(-fL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 --max-time 1800)
+    if [[ -t 1 && "$MODE_AUTO" -eq 0 ]]; then
+      curl_opts+=(--progress-bar)
+    else
+      curl_opts+=(-sS)
+    fi
+
+    if [[ -f "$part_file" ]]; then
+      if ! curl "${curl_opts[@]}" -C - -o "$part_file" "$target_url"; then
+        log "WARN: 断点续传失败，改为重新完整下载..."
+        rm -f "$part_file"
+        curl "${curl_opts[@]}" -o "$part_file" "$target_url"
+      fi
+    else
+      curl "${curl_opts[@]}" -o "$part_file" "$target_url"
+    fi
+
+    mv -f "$part_file" "$tgz_file"
+  fi
+
+  log "正在校验并解压安装包..."
+  rm -rf "$EXTRACT_TMP"
+  mkdir -p "$EXTRACT_TMP"
+  if ! tar -xzf "$tgz_file" -C "$EXTRACT_TMP"; then
+    log "ERROR: 压缩包校验/解压失败，已删除损坏文件。"
+    rm -rf "$EXTRACT_TMP" "$tgz_file"
+    return 1
+  fi
+
+  local extracted_root=""
+  if [[ -f "${EXTRACT_TMP}/antigravity" && -f "${EXTRACT_TMP}/resources/app.asar" ]]; then
+    extracted_root="$EXTRACT_TMP"
+  else
+    local candidate
+    candidate="$(find "$EXTRACT_TMP" -mindepth 1 -maxdepth 2 -type f -name 'antigravity' | head -n 1 || true)"
+    if [[ -n "$candidate" ]]; then
+      extracted_root="$(dirname "$candidate")"
+    fi
+  fi
+
+  if [[ -z "$extracted_root" || ! -f "${extracted_root}/resources/app.asar" ]]; then
+    log "ERROR: 解压后的目录结构异常，未找到 antigravity 主程序或 resources/app.asar。"
+    rm -rf "$EXTRACT_TMP" "$tgz_file"
+    return 1
+  fi
+
+  chmod +x "${extracted_root}/antigravity"
+  local extracted_ver
+  extracted_ver="$(read_asar_version "$extracted_root")"
+  if [[ "$extracted_ver" != "unknown" && "$extracted_ver" != "$target_ver" ]]; then
+    log "WARN: 解压包版本 (v${extracted_ver}) 与预期 (v${target_ver}) 不同，仍以实际版本为准。"
+    target_ver="$extracted_ver"
+  fi
+
+  rm -rf "$STAGED_DIR"
+  mv "$extracted_root" "$STAGED_DIR"
+  chmod 755 "$STAGED_DIR"
+  rm -rf "$EXTRACT_TMP" "$tgz_file"
+  printf '%s|%s|%s\n' "$target_ver" "$target_build" "$target_url" > "$STAGED_META"
+  chmod 644 "$STAGED_META"
+  log "新版 v${target_ver} (${target_build}) 已校验并暂存就绪。"
+}
+
+main() {
+  local arch_tag installed_ver latest_info latest_ver latest_build latest_url
+  arch_tag="$(detect_arch_tag)"
+  installed_ver="$(read_asar_version "$INSTALL_DIR")"
+
+  if [[ "$MODE_CHECK" -eq 1 ]]; then
+    latest_info="$(fetch_latest_info "$arch_tag")" || {
+      echo "ERROR: 无法从官方下载页获取最新版本信息。" >&2
+      exit 1
+    }
+    IFS='|' read -r latest_ver latest_build latest_url <<<"$latest_info"
+    echo "本地版本: v${installed_ver}"
+    echo "官方最新: v${latest_ver} (${latest_build})"
+    echo "下载地址: ${latest_url}"
+    if [[ -f "$STAGED_META" && -x "${STAGED_DIR}/antigravity" ]]; then
+      echo "本地暂存: v$(cut -d'|' -f1 "$STAGED_META") ($(cut -d'|' -f2 "$STAGED_META"))"
+    fi
+    if [[ "$installed_ver" != "unknown" ]] && ! version_gt "$latest_ver" "$installed_ver"; then
+      echo "状态: 已是最新版本"
+    else
+      echo "状态: 有新版本可更新"
+    fi
+    exit 0
+  fi
+
+  mkdir -p "$CACHE_DIR" "$(dirname "$LOCK_FILE")"
+  chmod 755 "$CACHE_DIR"
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    log "另一个 antigravity-update 进程正在运行，本次跳过。"
+    exit 0
+  fi
+
+  log "=== 开始检查 Antigravity 更新 (arch=${arch_tag}, auto=${MODE_AUTO}, force=${MODE_FORCE}) ==="
+  log "当前本地版本: v${installed_ver}"
+
+  latest_info="$(fetch_latest_info "$arch_tag")" || {
+    log "ERROR: 无法获取官方最新版本信息（可能是网络暂时波动）。"
+    local staged_line staged_ver
+    staged_line="$(read_staged_meta || true)"
+    if [[ -n "$staged_line" ]]; then
+      staged_ver="$(cut -d'|' -f1 <<<"$staged_line")"
+      if version_gt "$staged_ver" "$installed_ver" && ! is_antigravity_running; then
+        log "检测到本地已有暂存的新版本 v${staged_ver}，直接应用。"
+        apply_staged_update "$installed_ver" "$staged_ver"
+        exit $?
+      fi
+    fi
+    exit 1
+  }
+
+  IFS='|' read -r latest_ver latest_build latest_url <<<"$latest_info"
+  log "官方最新版本: v${latest_ver} (${latest_build})"
+
+  if [[ "$MODE_FORCE" -eq 0 && "$installed_ver" != "unknown" ]] && ! version_gt "$latest_ver" "$installed_ver"; then
+    log "Antigravity 桌面端已是最新版本 (v${installed_ver})，无需更新。"
+    cleanup_staged
+    update_cli_if_present
+    exit 0
+  fi
+
+  local staged_line staged_build=""
+  staged_line="$(read_staged_meta || true)"
+  if [[ -n "$staged_line" ]]; then
+    staged_build="$(cut -d'|' -f2 <<<"$staged_line")"
+  fi
+
+  if [[ "$MODE_FORCE" -eq 1 || "$staged_build" != "$latest_build" ]]; then
+    stage_release "$latest_ver" "$latest_build" "$latest_url"
+  else
+    log "检测到新版 v${latest_ver} (${latest_build}) 已提前暂存，跳过重复下载。"
+  fi
+
+  update_cli_if_present
+
+  if is_antigravity_running; then
+    if [[ "$MODE_KILL" -eq 1 ]]; then
+      log "检测到 Antigravity 正在运行，正在优雅关闭..."
+      pkill -TERM -f '^/opt/Antigravity/antigravity($| )' 2>/dev/null || true
+      local i
+      for i in $(seq 1 20); do
+        if ! is_antigravity_running; then
+          break
+        fi
+        sleep 0.5
+      done
+      if is_antigravity_running; then
+        log "ERROR: Antigravity 在 10 秒内未能退出，请手动关闭后重试。"
+        exit 2
+      fi
+    elif [[ "$MODE_AUTO" -eq 1 ]]; then
+      log "Antigravity 当前正在运行，已将 v${latest_ver} 暂存到 ${STAGED_DIR}，待退出后手动运行 antigravity-update 或下次开机自动生效。"
+      local today notify_key
+      today="$(date '+%Y-%m-%d')"
+      notify_key="${latest_build}|${today}"
+      if [[ ! -f "$NOTIFIED_META" ]] || [[ "$(cat "$NOTIFIED_META" 2>/dev/null || true)" != "$notify_key" ]]; then
+        notify_desktop \
+          "Antigravity 新版 v${latest_ver} 已就绪" \
+          "新版已下载完成。关闭 Antigravity 后在终端运行 antigravity-update（或下次重启后自动完成安装）。"
+        printf '%s\n' "$notify_key" > "$NOTIFIED_META"
+      fi
+      exit 0
+    else
+      log "新版 v${latest_ver} 已下载并暂存就绪，但检测到 Antigravity 正在运行。"
+      echo "提示：请先退出 Antigravity 窗口，再运行 antigravity-update（秒级替换，无需重新下载）；"
+      echo "      或者直接运行 antigravity-update --kill 自动关闭并升级。"
+      exit 2
+    fi
+  fi
+
+  apply_staged_update "$installed_ver" "$latest_ver"
+}
+
+main
