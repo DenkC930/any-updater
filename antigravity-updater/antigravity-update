@@ -177,7 +177,7 @@ print(f"{ver}|{ver}-{build_num}|{url}")
 }
 
 is_antigravity_running() {
-  pgrep -f '^/opt/Antigravity/antigravity($| )' >/dev/null 2>&1 \
+  pgrep -f '^/opt/Antigravity/antigravity(-app)?($| )' >/dev/null 2>&1 \
     || pgrep -f '^/opt/Antigravity/resources/bin/language_server($| )' >/dev/null 2>&1
 }
 
@@ -298,23 +298,28 @@ stage_release() {
   fi
 
   local extracted_root=""
-  if [[ -f "${EXTRACT_TMP}/antigravity" && -f "${EXTRACT_TMP}/resources/app.asar" ]]; then
+  if [[ ( -f "${EXTRACT_TMP}/antigravity" || -f "${EXTRACT_TMP}/antigravity-app" ) && -f "${EXTRACT_TMP}/resources/app.asar" ]]; then
     extracted_root="$EXTRACT_TMP"
   else
     local candidate
-    candidate="$(find "$EXTRACT_TMP" -mindepth 1 -maxdepth 2 -type f -name 'antigravity' | head -n 1 || true)"
+    candidate="$(find "$EXTRACT_TMP" -mindepth 1 -maxdepth 2 -type f \( -name 'antigravity' -o -name 'antigravity-app' \) | head -n 1 || true)"
     if [[ -n "$candidate" ]]; then
       extracted_root="$(dirname "$candidate")"
     fi
   fi
 
   if [[ -z "$extracted_root" || ! -f "${extracted_root}/resources/app.asar" ]]; then
-    log "ERROR: 解压后的目录结构异常，未找到 antigravity 主程序或 resources/app.asar。"
+    log "ERROR: 解压后的目录结构异常，未找到 antigravity / antigravity-app 主程序或 resources/app.asar。"
     rm -rf "$EXTRACT_TMP" "$tgz_file"
     return 1
   fi
 
-  chmod +x "${extracted_root}/antigravity"
+  if [[ -f "${extracted_root}/antigravity-app" ]]; then
+    chmod +x "${extracted_root}/antigravity-app"
+    [[ -e "${extracted_root}/antigravity" ]] || ln -sfn antigravity-app "${extracted_root}/antigravity"
+  else
+    chmod +x "${extracted_root}/antigravity"
+  fi
   local extracted_ver
   extracted_ver="$(read_asar_version "$extracted_root")"
   if [[ "$extracted_ver" != "unknown" && "$extracted_ver" != "$target_ver" ]]; then
@@ -409,7 +414,7 @@ main() {
   if is_antigravity_running; then
     if [[ "$MODE_KILL" -eq 1 ]]; then
       log "检测到 Antigravity 正在运行，正在优雅关闭..."
-      pkill -TERM -f '^/opt/Antigravity/antigravity($| )' 2>/dev/null || true
+      pkill -TERM -f '^/opt/Antigravity/antigravity(-app)?($| )' 2>/dev/null || true
       local i
       for i in $(seq 1 20); do
         if ! is_antigravity_running; then
